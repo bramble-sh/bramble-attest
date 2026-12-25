@@ -58,6 +58,14 @@ class SameMachine(unittest.TestCase):
         c = ba.check_same_machine("mailbox.bramble.sh", cf_der, self.der, b"", self.challenge)
         self.assertEqual((c.verdict, c.reason), ("could not check", "behind the emergency proxy"))
 
+    def test_cloudflares_issuer_is_known_however_openssl_prints_it(self):
+        for issuer in ('issuer=C = US, O = "Cloudflare, Inc.", CN = Cloudflare Inc ECC CA-3',  # OpenSSL 3.0
+                       "issuer=C=US, O=Cloudflare\\, Inc., CN=Cloudflare Inc ECC CA-3",  # OpenSSL 3.2 on
+                       "issuer= /C=US/O=Cloudflare, Inc./CN=Cloudflare Inc ECC CA-3"):  # LibreSSL
+            self.assertTrue(ba.behind_cloudflare(issuer), issuer)
+        self.assertFalse(ba.behind_cloudflare("issuer=C=US, O=Let's Encrypt, CN=YE2"))
+        self.assertFalse(ba.behind_cloudflare('issuer=O = "Not Cloudflare", CN = x'))
+
 
 if __name__ == "__main__":
     unittest.main()

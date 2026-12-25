@@ -312,6 +312,12 @@ def _openssl(args, data: bytes = b"") -> subprocess.CompletedProcess:
     return subprocess.run([OPENSSL, *args], input=data, capture_output=True, timeout=30)
 
 
+def behind_cloudflare(issuer: str) -> bool:
+    """Whether `openssl x509 -issuer` names Cloudflare as the issuing organisation, as OpenSSL 3.0
+    (O = "Cloudflare, Inc."), OpenSSL 3.2 on (O=Cloudflare\\, Inc.) and LibreSSL (/O=Cloudflare, Inc.) print it."""
+    return re.search(r'(?:^|[/,=\s])O\s*=\s*"?Cloudflare\b', issuer) is not None
+
+
 def check_same_machine(host, served_der: bytes, report_cert_der: bytes, signature: bytes, challenge: bytes) -> Check:
     name = f"the same machine serves {host}"
     public = {"cert_sha256": hashlib.sha256(served_der).hexdigest()}
@@ -321,7 +327,7 @@ def check_same_machine(host, served_der: bytes, report_cert_der: bytes, signatur
         with open(cert, "w") as f:
             f.write(ssl.DER_cert_to_PEM_cert(served_der))
         issuer = _openssl(["x509", "-in", cert, "-noout", "-issuer"]).stdout.decode(errors="replace")
-        if re.search(r"O\s*=\s*Cloudflare", issuer):
+        if behind_cloudflare(issuer):
             return Check(name, "could not check", "behind the emergency proxy", evidence, public)
         if served_der != report_cert_der:
             return Check(name, "fail", "app1 holds another certificate than the one served", evidence, public)
