@@ -20,6 +20,7 @@ import re
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import tempfile
 import urllib.request
@@ -322,3 +323,99 @@ def check_same_machine(host, served_der: bytes, report_cert_der: bytes, signatur
     if ok.returncode != 0:
         return Check(name, "fail", "app1's signature doesn't verify with the served certificate", evidence, public)
     return Check(name, "pass", "", evidence, public)
+
+
+# --- Signing with the volunteer's SSH agent ----------------------------------------------------
+
+
+class AgentError(Exception):
+    pass
+
+
+def ssh_string(b: bytes) -> bytes:
+    return struct.pack(">I", len(b)) + b
+
+
+def _read_string(buf: bytes, at: int):
+    n = struct.unpack(">I", buf[at:at + 4])[0]
+    return buf[at + 4:at + 4 + n], at + 4 + n
+
+
+def read_pubkey(path: str) -> bytes:
+    """The 32 raw bytes of an `ssh-ed25519` public key file (Sigsum's only key type)."""
+    with open(os.path.expanduser(path)) as f:
+        fields = f.read().split()
+    if len(fields) < 2 or fields[0] != "ssh-ed25519":
+        raise KeyError(f"{path} isn't an ssh-ed25519 public key (Sigsum signs with Ed25519 only)")
+    blob = base64.b64decode(fields[1])
+    kind, at = _read_string(blob, 0)
+    key, _ = _read_string(blob, at)
+    if kind != b"ssh-ed25519" or len(key) != 32:
+        raise KeyError(f"{path} isn't an ssh-ed25519 public key")
+    return key
+
+
+def _key_blob(pubkey: bytes) -> bytes:
+    return ssh_string(b"ssh-ed25519") + ssh_string(pubkey)
+
+
+def _agent(request: bytes, sock_path: str) -> bytes:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(30)
+        s.connect(sock_path)
+        s.sendall(ssh_string(request))
+        head = b""
+        while len(head) < 4:
+            chunk = s.recv(4 - len(head))
+            if not chunk:
+                raise AgentError("the agent closed the connection")
+            head += chunk
+        n = struct.unpack(">I", head)[0]
+        body = b""
+        while len(body) < n:
+            chunk = s.recv(n - len(body))
+            if not chunk:
+                raise AgentError("the agent closed the connection")
+            body += chunk
+    return body
+
+
+def agent_has_key(pubkey: bytes, sock_path: str) -> bool:
+    answer = _agent(bytes([11]), sock_path)  # SSH_AGENTC_REQUEST_IDENTITIES
+    if not answer or answer[0] != 12:
+        raise AgentError("the agent didn't list its keys")
+    count, at = struct.unpack(">I", answer[1:5])[0], 5
+    for _ in range(count):
+        blob, at = _read_string(answer, at)
+        _, at = _read_string(answer, at)
+        if blob == _key_blob(pubkey):
+            return True
+    return False
+
+
+def agent_sign(data: bytes, pubkey: bytes, sock_path: str) -> bytes:
+    """A raw Ed25519 signature over `data`, made by the agent holding `pubkey`."""
+    answer = _agent(bytes([13]) + ssh_string(_key_blob(pubkey)) + ssh_string(data) + struct.pack(">I", 0), sock_path)
+    if not answer or answer[0] != 14:
+        raise AgentError("the agent refused to sign (is the key loaded, and is it Ed25519?)")
+    sig_blob, _ = _read_string(answer, 1)
+    kind, at = _read_string(sig_blob, 0)
+    sig, _ = _read_string(sig_blob, at)
+    if kind != b"ssh-ed25519" or len(sig) != 64:
+        raise AgentError("the agent's signature isn't Ed25519")
+    return sig
+
+
+SPKI_ED25519 = bytes.fromhex("302a300506032b6570032100")
+
+
+def ed25519_verify(pubkey: bytes, data: bytes, sig: bytes) -> bool:
+    """With `openssl pkeyutl` (OpenSSL 3; macOS's LibreSSL has no Ed25519)."""
+    pem = "-----BEGIN PUBLIC KEY-----\n" + base64.b64encode(SPKI_ED25519 + pubkey).decode() + "\n-----END PUBLIC KEY-----\n"
+    with tempfile.TemporaryDirectory() as d:
+        k, m, g = (os.path.join(d, n) for n in ("k.pem", "m", "s"))
+        for path, content in ((k, pem.encode()), (m, data), (g, sig)):
+            with open(path, "wb") as f:
+                f.write(content)
+        p = _openssl(["pkeyutl", "-verify", "-pubin", "-inkey", k, "-rawin", "-in", m, "-sigfile", g])
+    return p.returncode == 0
