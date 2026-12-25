@@ -11,6 +11,8 @@ Python 3.9+, standard library only; uses the `ssh` and `openssl` commands.
 """
 
 import base64
+import datetime
+import fnmatch
 import hashlib
 import json
 import shutil
@@ -190,3 +192,80 @@ def check_published_code(service, version, deploys, statements_, running, config
         if not gh["ok"]:
             return verdict("fail", "gh attestation verify refused it")
     return verdict("pass")
+
+
+# --- The privacy checks, over app1's report of facts -------------------------------------------
+
+
+def _ts(text: str) -> datetime.datetime:
+    return datetime.datetime.strptime(text[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+
+
+def _has_key(obj, keys) -> bool:
+    if isinstance(obj, dict):
+        return any(k in keys or _has_key(v, keys) for k, v in obj.items())
+    if isinstance(obj, list):
+        return any(_has_key(v, keys) for v in obj)
+    return False
+
+
+def privacy_checks(facts: dict, expected: dict) -> list:
+    """One check per privacy promise the report can back (checks.md)."""
+    out = []
+
+    def add(name, ok, reason, evidence, public):
+        out.append(Check(name, "pass" if ok else "fail", "" if ok else reason, evidence, public))
+
+    names = [c["name"] for c in facts.get("containers", [])]
+    extra = [n for n in names if n not in expected.get("containers", {})]
+    allowed = expected.get("host_processes", [])
+    host = [p["exe"] for p in facts.get("processes", []) if not p.get("container")]
+    stray = sorted({e for e in host if not any(fnmatch.fnmatch(e, a) for a in allowed)})
+    add("nothing else runs", not extra and not stray,
+        f"{len(extra)} container(s) and {len(stray)} host program(s) not expected",
+        {"containers": names, "host_processes": sorted(set(host))},
+        {"containers": len(names), "unexpected_containers": len(extra), "unexpected_host_programs": len(stray)})
+
+    counts = facts.get("log_counts", {})
+    noisy = [n for n, c in counts.get("containers", {}).items() if c.get("addresses") or c.get("requests")]
+    units = expected.get("journal_address_units", [])
+    journal = counts.get("journal", {})
+    other = [u for u, c in journal.items()
+             if (c.get("addresses") or c.get("requests")) and not any(fnmatch.fnmatch(u, p) for p in units)]
+    files = facts.get("access_logs", [])
+    add("no request logs", not noisy and not other and not files,
+        f"addresses or requests in {len(noisy)} container log(s), {len(other)} journal unit(s), {len(files)} access log file(s)",
+        {"log_counts": counts, "access_logs": files},
+        {"container_logs_with_addresses": len(noisy), "other_journal_units_with_addresses": len(other),
+         "access_log_files": len(files),
+         "ssh_journal_lines_with_addresses": sum(c.get("addresses", 0) for u, c in journal.items()
+                                                 if any(fnmatch.fnmatch(u, p) for p in units))})
+
+    caddy = facts.get("caddy", {})
+    add("caddy logs no requests", not caddy.get("access_logging", True),
+        "Caddy's running config writes an access log",
+        {"logging": caddy.get("logging"), "access_logging": caddy.get("access_logging")},
+        {"access_logging": bool(caddy.get("access_logging", True))})
+
+    schema = facts.get("mailbox_schema_sha256", "")
+    add("no undeclared fields", schema in expected.get("mailbox_schema_sha256", []),
+        "the mailbox's tables aren't a schema checks.md lists",
+        {"mailbox_schema_sha256": schema}, {"mailbox_schema_sha256": schema})
+
+    swept, young = facts.get("sweep_ran_today") is True, facts.get("messages_under_365_days") is True
+    add("delivered changes deleted", swept and young,
+        "the sweep didn't run today" if not swept else "a message is older than 365 days",
+        {"sweep_ran_today": swept, "messages_under_365_days": young},
+        {"sweep_ran_today": swept, "messages_under_365_days": young})
+
+    now = _ts(facts.get("host", {}).get("time", "1970-01-01T00:00:00"))
+    dates = facts.get("backup_dates", [])
+    oldest = max(((now - _ts(d)).total_seconds() / 86400 for d in dates), default=0.0)
+    add("backups 14 days at most", oldest < 15, f"the oldest backup is {oldest:.1f} days old",
+        {"backup_dates": dates}, {"backups": len(dates), "oldest_days": round(oldest, 1)})
+
+    rules = facts.get("nft_ruleset", {})
+    copying = _has_key(rules, {"dup", "fwd", "log"})
+    add("no packet copying", not copying, "a firewall rule copies or logs packets",
+        {"nft_ruleset": rules}, {"copies_or_logs_packets": copying})
+    return out

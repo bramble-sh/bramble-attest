@@ -1,0 +1,27 @@
+{
+ "containers": {
+  "caddy-caddy-1": {
+   "allowed_diff": [],
+   "source": "built on app1 from a pinned Caddy release (bramble-infra)"
+  },
+  "mailbox-mailbox-1": {
+   "allowed_diff": [],
+   "source": "attested: ghcr.io/bramble-sh/mailbox by server-deploy.yml"
+  },
+  "relay-relay-1": {
+   "allowed_diff": [],
+   "source": "attested: ghcr.io/bramble-sh/relay by server-deploy.yml"
+  }
+ },
+ "host_processes": [
+  "/usr/sbin/sshd"
+ ],
+ "journal_address_units": [
+  "ssh.service",
+  "sshd-session",
+  "session-*.scope"
+ ],
+ "mailbox_schema_sha256": [
+  "aeb8143b02bb8e0e2c8ce9fc5636287efa13758057c6788a0980c5686396ea39"
+ ]
+}

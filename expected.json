@@ -1,0 +1,39 @@
+{
+ "containers": {
+  "admin-admin-1": {
+   "allowed_diff": [],
+   "source": "Bramble's admin, source not public"
+  },
+  "billing-billing-1": {
+   "allowed_diff": [],
+   "source": "Bramble's billing, source not public"
+  },
+  "caddy-caddy-1": {
+   "allowed_diff": [],
+   "source": "built on app1 from a pinned Caddy release with the caddy-dns/cloudflare module"
+  },
+  "coturn-coturn-1": {
+   "allowed_diff": [],
+   "source": "the coturn project's image, pinned by digest"
+  },
+  "mailbox-mailbox-1": {
+   "allowed_diff": [],
+   "source": "attested: ghcr.io/bramble-sh/mailbox, built by bramble-sh/bramble's server-deploy.yml from main"
+  },
+  "relay-relay-1": {
+   "allowed_diff": [],
+   "source": "attested: ghcr.io/bramble-sh/relay, built by bramble-sh/bramble's server-deploy.yml from main"
+  },
+  "site-fns-site-fns-1": {
+   "allowed_diff": [],
+   "source": "built on app1 from bramble-sh/bramble's services/site-fns (not attested yet)"
+  }
+ },
+ "host_processes": [],
+ "journal_address_units": [
+  "ssh.service",
+  "sshd-session",
+  "session-*.scope"
+ ],
+ "mailbox_schema_sha256": []
+}
