@@ -1,1 +1,8 @@
-[]
+[
+ {
+  "name": "owner",
+  "user": "attest-owner",
+  "key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC3U8lruxpPTXxOQLrQHohk0vc2NnKYpFlaxklHO7WXV bramble-attest",
+  "display": null
+ }
+]
