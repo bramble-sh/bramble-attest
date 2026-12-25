@@ -1,9 +1,7 @@
 # The checks
 
-DRAFT, not yet approved for publishing.
-
 Each check backs a sentence of Bramble's privacy page (https://bramble.sh/privacy, as it reads from
-24 December 2026) or of its transparency page. Each ends in one of three verdicts: pass, fail, or
+25 December 2026) or of its transparency page. Each ends in one of three verdicts: pass, fail, or
 could not check (with the reason). What's published is the verdict, a fingerprint of the facts it
 used and the facts that are safe to show; the full facts stay on the volunteer's machine.
 
