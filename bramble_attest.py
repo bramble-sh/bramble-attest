@@ -23,6 +23,8 @@ import ssl
 import struct
 import subprocess
 import tempfile
+import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
@@ -419,3 +421,88 @@ def ed25519_verify(pubkey: bytes, data: bytes, sig: bytes) -> bool:
                 f.write(content)
         p = _openssl(["pkeyutl", "-verify", "-pubin", "-inkey", k, "-rawin", "-in", m, "-sigfile", g])
     return p.returncode == 0
+
+
+# --- Sigsum (log.md v1) -------------------------------------------------------------------------
+
+# The logs of the sigsum-generic-2025-1 policy Bramble's releases use (bramble-sh/bramble
+# scripts/sigsum-monitor.ts); results go to the first.
+SIGSUM_LOGS = [
+    ("https://seasalp.glasklar.is", "0ec7e16843119b120377a73913ac6acbc2d03d82432e2c36b841b09a95841f25"),
+    ("https://ginkgo.tlog.mullvad.net", "f00c159663d09bbda6131ee1816863b6adcacfe80b0b288000b11aba8fe38314"),
+]
+LEAF_NAMESPACE = b"sigsum.org/v1/tree-leaf\x00"
+
+
+class SigsumRefused(Exception):
+    def __init__(self, status: int, text: str):
+        super().__init__(f"Sigsum answered {status}: {text[:200]}")
+        self.status = status
+
+
+def leaf_message(result_bytes: bytes) -> bytes:
+    """What add-leaf sends; the log stores its hash."""
+    return hashlib.sha256(result_bytes).digest()
+
+
+def leaf_checksum(result_bytes: bytes) -> bytes:
+    """What the log stores and monitors match: sha256(sha256(result))."""
+    return hashlib.sha256(leaf_message(result_bytes)).digest()
+
+
+def signed_data(result_bytes: bytes) -> bytes:
+    """The 56 bytes the volunteer's key signs, for Sigsum and for app1's log alike."""
+    return LEAF_NAMESPACE + leaf_checksum(result_bytes)
+
+
+def leaf_hash(checksum: bytes, signature: bytes, pubkey: bytes) -> bytes:
+    return hashlib.sha256(b"\x00" + checksum + signature + hashlib.sha256(pubkey).digest()).digest()
+
+
+def _sigsum(url: str, body: bytes = None, headers=None):
+    req = urllib.request.Request(url, data=body, headers={"User-Agent": "bramble-attest", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(errors="replace")
+
+
+def _fields(text: str) -> dict:
+    out = {}
+    for line in text.splitlines():
+        k, _, v = line.partition("=")
+        if k:
+            out.setdefault(k, []).append(v)
+    return out
+
+
+def submit(log_url: str, message: bytes, signature: bytes, pubkey: bytes, token: str, tries: int = 20) -> None:
+    """add-leaf until the log answers 200 (committed); 202 means ask again."""
+    body = f"message={message.hex()}\nsignature={signature.hex()}\npublic_key={pubkey.hex()}\n".encode()
+    for _ in range(tries):
+        status, text = _sigsum(f"{log_url}/add-leaf", body, {"Sigsum-Token": token})
+        if status == 200:
+            return
+        if status != 202:
+            raise SigsumRefused(status, text)
+        time.sleep(3)
+    raise SigsumRefused(202, "accepted but never committed")
+
+
+def inclusion_proof(log_url: str, leaf_hash_: bytes, timeout_s: int = 120) -> dict:
+    """The leaf's place in a signed tree head, once the log has sequenced it."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        status, text = _sigsum(f"{log_url}/get-tree-head")
+        if status == 200:
+            head = _fields(text)
+            size = int(head["size"][0])
+            status, text = _sigsum(f"{log_url}/get-inclusion-proof/{size}/{leaf_hash_.hex()}")
+            if status == 200:
+                proof = _fields(text)
+                return {"log": log_url, "size": size, "root_hash": head["root_hash"][0], "tree_head": head,
+                        "leaf_index": int(proof["leaf_index"][0]), "node_hash": proof.get("node_hash", [])}
+        if time.monotonic() > deadline:
+            raise SigsumRefused(status, "the leaf wasn't in a tree head in time")
+        time.sleep(5)
