@@ -347,18 +347,22 @@ def _read_string(buf: bytes, at: int):
     return buf[at + 4:at + 4 + n], at + 4 + n
 
 
-def read_pubkey(path: str) -> bytes:
-    """The 32 raw bytes of an `ssh-ed25519` public key file (Sigsum's only key type)."""
-    with open(os.path.expanduser(path)) as f:
-        fields = f.read().split()
+def parse_pubkey(line: str, where: str = "the key") -> bytes:
+    """The 32 raw bytes of an `ssh-ed25519 AAAA...` line (Sigsum's only key type)."""
+    fields = line.split()
     if len(fields) < 2 or fields[0] != "ssh-ed25519":
-        raise KeyError(f"{path} isn't an ssh-ed25519 public key (Sigsum signs with Ed25519 only)")
+        raise KeyError(f"{where} isn't an ssh-ed25519 public key (Sigsum signs with Ed25519 only)")
     blob = base64.b64decode(fields[1])
     kind, at = _read_string(blob, 0)
     key, _ = _read_string(blob, at)
     if kind != b"ssh-ed25519" or len(key) != 32:
-        raise KeyError(f"{path} isn't an ssh-ed25519 public key")
+        raise KeyError(f"{where} isn't an ssh-ed25519 public key")
     return key
+
+
+def read_pubkey(path: str) -> bytes:
+    with open(os.path.expanduser(path)) as f:
+        return parse_pubkey(f.read(), path)
 
 
 def _key_blob(pubkey: bytes) -> bytes:
@@ -435,6 +439,13 @@ SIGSUM_LOGS = [
     ("https://seasalp.glasklar.is", "0ec7e16843119b120377a73913ac6acbc2d03d82432e2c36b841b09a95841f25"),
     ("https://ginkgo.tlog.mullvad.net", "f00c159663d09bbda6131ee1816863b6adcacfe80b0b288000b11aba8fe38314"),
 ]
+# The same policy's witnesses, two of which must cosign a tree head (check_log.py).
+SIGSUM_WITNESSES = [
+    ("witness.glasklar.is", "b2106db9065ec97f25e09c18839216751a6e26d8ed8b41e485a563d3d1498536"),
+    ("witness.mullvad.net", "15d6d0141543247b74bab3c1076372d9c894f619c376d64b29aa312cc00f61ad"),
+    ("tillitis.se/tillitis-witness-1", "076be8c9ee7ea60916f0df3608c945d7730082ecb37749dad2c9ed339fea770c"),
+]
+SIGSUM_QUORUM = 2
 LEAF_NAMESPACE = b"sigsum.org/v1/tree-leaf\x00"
 
 
