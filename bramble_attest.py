@@ -21,6 +21,7 @@ import shutil
 import socket
 import ssl
 import struct
+import sys
 import subprocess
 import tempfile
 import time
@@ -506,3 +507,176 @@ def inclusion_proof(log_url: str, leaf_hash_: bytes, timeout_s: int = 120) -> di
         if time.monotonic() > deadline:
             raise SigsumRefused(status, "the leaf wasn't in a tree head in time")
         time.sleep(5)
+
+
+# --- The run ------------------------------------------------------------------------------------
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HOST_KEYS = os.path.join(HERE, "app1_host_keys")
+SSH_HOST = "mailbox.bramble.sh"  # the name being checked; its keys are pinned as bramble-app1
+HOSTS = ("mailbox.bramble.sh", "relay.bramble.sh")
+SERVICES = {"mailbox": "mailbox-mailbox-1", "relay": "relay-relay-1"}
+DEPLOYS = f"https://raw.githubusercontent.com/{REPO}/deploys/deploys.jsonl"
+OCI = ("application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, "
+       "application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json")
+
+
+class SSHError(Exception):
+    def __init__(self, code: int, stderr: str):
+        super().__init__(f"ssh exited {code}: {stderr[-300:]}")
+        self.code, self.stderr = code, stderr
+
+
+def ssh(cfg: Config, request: str, stdin: bytes = b"") -> bytes:
+    p = subprocess.run(
+        ["ssh", "-o", f"UserKnownHostsFile={HOST_KEYS}", "-o", "StrictHostKeyChecking=yes",
+         "-o", "HostKeyAlias=bramble-app1", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+         "-i", os.path.expanduser(cfg.key_path), f"{cfg.user}@{SSH_HOST}", request],
+        input=stdin, capture_output=True, timeout=180,
+    )
+    if p.returncode != 0:
+        raise SSHError(p.returncode, p.stderr.decode(errors="replace"))
+    return p.stdout
+
+
+def running(facts: dict, service: str) -> dict:
+    for c in facts.get("containers", []):
+        if c.get("name") == SERVICES.get(service):
+            return {k: c.get(k) for k in ("repo_digest", "image_id", "diff", "volumes")}
+    return {}
+
+
+def _json(url: str, headers=None, missing=None):
+    try:
+        return json.loads(fetch(url, headers))
+    except urllib.error.HTTPError as e:
+        if e.code == 404 and missing is not None:
+            return missing
+        raise
+
+
+def _published_code(service: str, facts: dict, expected: dict) -> Check:
+    version = _json(f"https://{service}.bramble.sh/version")
+    deploys = [json.loads(l) for l in fetch(DEPLOYS).decode().splitlines() if l.strip()]
+    digest = digest_of(version.get("image", ""))
+    api = _json(f"https://api.github.com/repos/{REPO}/attestations/{digest}",
+                {"Accept": "application/vnd.github+json"}, missing={"attestations": []})
+    token = _json(f"https://ghcr.io/token?scope=repository:bramble-sh/{service}:pull")["token"]
+    auth = {"Authorization": f"Bearer {token}", "Accept": OCI}
+
+    def manifest(d):
+        return _json(f"https://ghcr.io/v2/bramble-sh/{service}/manifests/{d}", auth)
+
+    allowed = expected.get("containers", {}).get(SERVICES[service], {}).get("allowed_diff", [])
+    return check_published_code(service, version, deploys, statements(api), running(facts, service),
+                                config_digest(manifest(digest), manifest), allowed)
+
+
+def run_checks(facts: dict, challenge: bytes, expected: dict, cfg: Config) -> list:
+    out = []
+    for host in HOSTS:
+        try:
+            mine = facts.get("certs", {}).get(host, {})
+            out.append(check_same_machine(host, served_cert(host), base64.b64decode(mine.get("der", "")),
+                                          base64.b64decode(mine.get("signature", "")), challenge))
+        except (OSError, ssl.SSLError, ValueError) as e:
+            out.append(Check(f"the same machine serves {host}", "could not check", f"couldn't reach {host}",
+                             {"error": str(e)[:300]}, {}))
+    for service in SERVICES:
+        try:
+            out.append(_published_code(service, facts, expected))
+        except (OSError, ValueError, KeyError) as e:
+            out.append(Check(f"{service} runs the published code", "could not check",
+                             "GitHub, the registry or the service didn't answer", {"error": str(e)[:300]}, {}))
+    return out + privacy_checks(facts, expected)
+
+
+def script_commit() -> str:
+    p = subprocess.run(["git", "-C", HERE, "rev-parse", "HEAD"], capture_output=True, text=True)
+    return p.stdout.strip() if p.returncode == 0 else "unknown"
+
+
+def local_log(env) -> str:
+    d = os.path.join(env.get("HOME") or os.path.expanduser("~"), ".bramble-attest")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return os.path.join(d, "log.jsonl")
+
+
+def _append(path: str, record: dict) -> None:
+    with open(path, "a") as f:
+        f.write(json.dumps(record, sort_keys=True) + "\n")
+
+
+def _records(path: str) -> list:
+    if not os.path.exists(path):
+        return []
+    with open(path) as f:
+        return [json.loads(l) for l in f if l.strip()]
+
+
+def _result_sha(line: dict) -> str:
+    return hashlib.sha256(canonical(line["result"])).hexdigest()
+
+
+def publish_pending(cfg: Config, log: str, pubkey: bytes) -> int:
+    """Sigsum first, then app1's log, oldest first; stops at the first refusal. Returns how many."""
+    records = _records(log)
+    done = {r["published"] for r in records if "published" in r}
+    pending = [r["pending"] for r in records if "pending" in r and _result_sha(r["pending"]) not in done]
+    count = 0
+    for line in pending:
+        rb, sig = canonical(line["result"]), bytes.fromhex(line["signature"])
+        try:
+            submit(SIGSUM_LOGS[0][0], leaf_message(rb), sig, pubkey, cfg.token)
+            proof = inclusion_proof(SIGSUM_LOGS[0][0], leaf_hash(leaf_checksum(rb), sig, pubkey))
+            ssh(cfg, "append", canonical(line) + b"\n")
+        except (SigsumRefused, SSHError, OSError) as e:
+            print(f"bramble-attest: not published yet, kept for the next run: {e}", file=sys.stderr)
+            break
+        _append(log, {"published": _result_sha(line), "proof": proof})
+        count += 1
+    return count
+
+
+def exit_code(checks) -> int:
+    verdicts = {c.verdict for c in checks}
+    return 1 if "fail" in verdicts else 2 if "could not check" in verdicts else 0
+
+
+def main(argv, env) -> int:
+    try:
+        cfg = Config.from_env(env)
+        pubkey = read_pubkey(cfg.key_path)
+        sock = env.get("SSH_AUTH_SOCK", "")
+        if not sock or not agent_has_key(pubkey, sock):
+            raise ConfigError(f"your SSH agent doesn't hold {cfg.key_path}: add it to the agent first")
+    except (ConfigError, KeyError, OSError, AgentError) as e:
+        print(f"bramble-attest: {e}", file=sys.stderr)
+        return 3
+    log = local_log(env)
+    challenge = os.urandom(32)
+    report, facts = b"", {}
+    try:
+        report = ssh(cfg, f"report {challenge.hex()}")
+        facts = json.loads(report)
+        with open(os.path.join(HERE, "expected.json")) as f:
+            checks = run_checks(facts, challenge, json.load(f), cfg)
+    except SSHError as e:
+        if "IDENTIFICATION HAS CHANGED" in e.stderr or "Host key verification failed" in e.stderr:
+            checks = [Check("the pinned SSH host key", "fail", "app1's SSH host key isn't the one this repo pins",
+                            {"ssh": e.stderr[-500:]}, {})]
+        else:
+            checks = [Check("app1 answers", "could not check", "app1 didn't answer over SSH", {"ssh": e.stderr[-500:]}, {})]
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    entry = result_entry(checks, pubkey.hex(), hashlib.sha256(report).hexdigest(), script_commit(), now)
+    signature = agent_sign(signed_data(canonical(entry)), pubkey, sock)
+    _append(log, {"pending": {"result": entry, "key": pubkey.hex(), "signature": signature.hex()}, "report": facts})
+    published = publish_pending(cfg, log, pubkey)
+    for c in checks:
+        print(f"{c.verdict:16} {c.name}{': ' + c.reason if c.reason else ''}")
+    print(f"published {published} result(s); your log: {log}")
+    return exit_code(checks)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:], os.environ))
