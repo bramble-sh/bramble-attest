@@ -15,8 +15,13 @@ import datetime
 import fnmatch
 import hashlib
 import json
+import os
+import re
 import shutil
+import socket
+import ssl
 import subprocess
+import tempfile
 import urllib.request
 from dataclasses import dataclass, field
 
@@ -269,3 +274,51 @@ def privacy_checks(facts: dict, expected: dict) -> list:
     add("no packet copying", not copying, "a firewall rule copies or logs packets",
         {"nft_ruleset": rules}, {"copies_or_logs_packets": copying})
     return out
+
+
+# --- The same machine: app1 signs our challenge with the key of the certificate the names serve --
+
+OPENSSL = os.environ.get("BRAMBLE_ATTEST_OPENSSL", "openssl")
+CHALLENGE_CONTEXT = b"bramble-attest/v1 challenge\x00"
+
+
+def challenge_message(host: str, challenge: bytes) -> bytes:
+    return CHALLENGE_CONTEXT + host.encode() + b"\x00" + challenge
+
+
+def served_cert(host: str) -> bytes:
+    """The certificate `host` serves to anyone, DER."""
+    ctx = ssl.create_default_context()
+    with socket.create_connection((host, 443), timeout=20) as raw:
+        with ctx.wrap_socket(raw, server_hostname=host) as tls:
+            return tls.getpeercert(binary_form=True)
+
+
+def _openssl(args, data: bytes = b"") -> subprocess.CompletedProcess:
+    return subprocess.run([OPENSSL, *args], input=data, capture_output=True, timeout=30)
+
+
+def check_same_machine(host, served_der: bytes, report_cert_der: bytes, signature: bytes, challenge: bytes) -> Check:
+    name = f"the same machine serves {host}"
+    public = {"cert_sha256": hashlib.sha256(served_der).hexdigest()}
+    evidence = dict(public, report_cert_sha256=hashlib.sha256(report_cert_der).hexdigest())
+    with tempfile.TemporaryDirectory() as d:
+        cert = os.path.join(d, "served.pem")
+        with open(cert, "w") as f:
+            f.write(ssl.DER_cert_to_PEM_cert(served_der))
+        issuer = _openssl(["x509", "-in", cert, "-noout", "-issuer"]).stdout.decode(errors="replace")
+        if re.search(r"O\s*=\s*Cloudflare", issuer):
+            return Check(name, "could not check", "behind the emergency proxy", evidence, public)
+        if served_der != report_cert_der:
+            return Check(name, "fail", "app1 holds another certificate than the one served", evidence, public)
+        key = os.path.join(d, "served.pub")
+        with open(key, "wb") as f:
+            f.write(_openssl(["x509", "-in", cert, "-noout", "-pubkey"]).stdout)
+        sig = os.path.join(d, "sig")
+        with open(sig, "wb") as f:
+            f.write(signature)
+        ok = _openssl(["dgst", "-sha256", "-verify", key, "-signature", sig], challenge_message(host, challenge))
+    evidence["openssl"] = (ok.stdout + ok.stderr).decode(errors="replace").strip()[-500:]
+    if ok.returncode != 0:
+        return Check(name, "fail", "app1's signature doesn't verify with the served certificate", evidence, public)
+    return Check(name, "pass", "", evidence, public)
