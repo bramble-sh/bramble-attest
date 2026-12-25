@@ -42,6 +42,15 @@ class Model(unittest.TestCase):
         )
         self.assertEqual((cfg.user, cfg.key_path, cfg.token), ("attest-x", "/k.pub", "bramble.sh ab"))
 
+    def test_the_token_line_sigsum_token_prints_works_as_given(self):
+        env = {"BRAMBLE_ATTEST_USER": "attest-x", "BRAMBLE_ATTEST_KEY": "/k.pub",
+               "BRAMBLE_ATTEST_TOKEN": "sigsum-token: attest.bramble.sh ab\n"}
+        self.assertEqual(ba.Config.from_env(env).token, "attest.bramble.sh ab")
+        env["BRAMBLE_ATTEST_TOKEN"] = "ab"
+        with self.assertRaises(ba.ConfigError) as e:
+            ba.Config.from_env(env)
+        self.assertIn("attest.bramble.sh", str(e.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

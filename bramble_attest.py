@@ -90,7 +90,14 @@ class Config:
         for name in names:
             if not env.get(name, "").strip():
                 raise ConfigError(f"{name} isn't set (see README.md)")
-        return cls(*(env[n].strip() for n in names))
+        user, key_path, token = (env[n].strip() for n in names)
+        # As `sigsum-token create -d` prints it ("sigsum-token: <domain> <hex>"), or just what follows.
+        if token.lower().startswith("sigsum-token:"):
+            token = token.split(":", 1)[1].strip()
+        parts = token.split()
+        if len(parts) != 2 or not re.fullmatch(r"[0-9a-fA-F]+", parts[1]):
+            raise ConfigError('BRAMBLE_ATTEST_TOKEN should read "attest.bramble.sh <hex>", as it was given to you')
+        return cls(user, key_path, " ".join(parts))
 
 
 # --- What app1 says it runs, against GitHub ---------------------------------------------------
