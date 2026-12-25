@@ -1,0 +1,2 @@
+{"time":"2026-12-24T18:36:42Z","service":"mailbox","image":"ghcr.io/bramble-sh/mailbox@sha256:8d8a23e527e082cd4830453b97637cdf660caccafb06a39d04c763ac2b59b2f6","commit":"99dcac562cf0eba4bf0cc01c065f9c31558bcf42","run":"https://github.com/bramble-sh/bramble/actions/runs/51643392488"}
+{"time":"2026-12-24T18:39:19Z","service":"relay","image":"ghcr.io/bramble-sh/relay@sha256:bd0e42ef59b2d7a6ddb83e0514ac61edefbfa2f416f5d18004283e2325932dc6","commit":"99dcac562cf0eba4bf0cc01c065f9c31558bcf42","run":"https://github.com/bramble-sh/bramble/actions/runs/51643405833"}

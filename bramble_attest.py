@@ -10,8 +10,12 @@ app1's public log and in ~/.bramble-attest/log.jsonl. See README.md and checks.m
 Python 3.9+, standard library only; uses the `ssh` and `openssl` commands.
 """
 
+import base64
 import hashlib
 import json
+import shutil
+import subprocess
+import urllib.request
 from dataclasses import dataclass, field
 
 VERDICTS = ("pass", "fail", "could not check")
@@ -76,3 +80,113 @@ class Config:
             if not env.get(name, "").strip():
                 raise ConfigError(f"{name} isn't set (see README.md)")
         return cls(*(env[n].strip() for n in names))
+
+
+# --- What app1 says it runs, against GitHub ---------------------------------------------------
+
+REPO = "bramble-sh/bramble"
+DEPLOY_WORKFLOW = ".github/workflows/server-deploy.yml"
+MAIN = "refs/heads/main"
+
+
+def fetch(url: str, headers=None) -> bytes:
+    """Every network read but SSH and Sigsum's goes through here."""
+    req = urllib.request.Request(url, headers={"User-Agent": "bramble-attest", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read()
+
+
+def digest_of(image: str) -> str:
+    """ghcr.io/bramble-sh/mailbox@sha256:<hex> -> sha256:<hex>"""
+    return image.split("@", 1)[1] if "@" in image else ""
+
+
+def newest_deploy(lines, service: str):
+    mine = [d for d in lines if d.get("service") == service]
+    return mine[-1] if mine else None
+
+
+def statements(api_answer: dict) -> list:
+    """The in-toto statements in GitHub's attestations API answer."""
+    out = []
+    for a in api_answer.get("attestations", []):
+        env = a.get("bundle", {}).get("dsseEnvelope", {})
+        if env.get("payloadType") == "application/vnd.in-toto+json":
+            out.append(json.loads(base64.b64decode(env["payload"])))
+    return out
+
+
+def attested(statement: dict, digest: str, commit: str) -> bool:
+    """Built by server-deploy.yml on main, from that commit, into that digest."""
+    algo, _, hexd = digest.partition(":")
+    if not any(s.get("digest", {}).get(algo) == hexd for s in statement.get("subject", [])):
+        return False
+    build = statement.get("predicate", {}).get("buildDefinition", {})
+    wf = build.get("externalParameters", {}).get("workflow", {})
+    if (wf.get("repository"), wf.get("path"), wf.get("ref")) != (f"https://github.com/{REPO}", DEPLOY_WORKFLOW, MAIN):
+        return False
+    return any(d.get("digest", {}).get("gitCommit") == commit for d in build.get("resolvedDependencies", []))
+
+
+def config_digest(manifest: dict, fetch_manifest) -> str:
+    """The image config's digest: from the manifest, or from an index's linux/amd64 manifest."""
+    if "manifests" in manifest:
+        for m in manifest["manifests"]:
+            p = m.get("platform", {})
+            if (p.get("os"), p.get("architecture")) == ("linux", "amd64"):
+                return fetch_manifest(m["digest"])["config"]["digest"]
+        return ""
+    return manifest.get("config", {}).get("digest", "")
+
+
+def gh_verify(image: str):
+    """GitHub's own verification, when `gh` is installed; None when it isn't."""
+    if not shutil.which("gh"):
+        return None
+    p = subprocess.run(
+        ["gh", "attestation", "verify", f"oci://{image}", "-R", REPO,
+         "--signer-workflow", f"{REPO}/{DEPLOY_WORKFLOW}"],
+        capture_output=True, text=True, timeout=120,
+    )
+    return {"ok": p.returncode == 0, "output": (p.stdout + p.stderr)[-2000:]}
+
+
+def check_published_code(service, version, deploys, statements_, running, config, allowed_diff=()) -> Check:
+    """The container serving `service` runs the newest attested deploy, unchanged."""
+    name = f"{service} runs the published code"
+    digest = digest_of(version.get("image", ""))
+    evidence = {"version": version, "running": running, "config_digest": config}
+    public = {"digest": digest, "commit": version.get("commit", ""), "config_digest": config}
+    newest = newest_deploy(deploys, service)
+
+    def verdict(v, reason=""):
+        return Check(name, v, reason, evidence, public)
+
+    if not digest:
+        return verdict("fail", "/version names no image by digest")
+    if newest is None:
+        return verdict("fail", f"the deploys log has no deploy of {service}")
+    if digest != digest_of(newest["image"]):
+        if any(digest == digest_of(d.get("image", "")) for d in deploys if d.get("service") == service):
+            return verdict("fail", "it runs an older deploy, not the newest")
+        return verdict("could not check", "deploy in progress")
+    if newest.get("commit") != version.get("commit"):
+        return verdict("fail", "/version's commit isn't the deploy's")
+    if digest_of(running.get("repo_digest", "")) != digest:
+        return verdict("fail", "the running container's image isn't the one /version names")
+    if running.get("image_id") != digest:
+        return verdict("fail", "the running container's image ID isn't the attested digest")
+    if not any(attested(st, digest, version["commit"]) for st in statements_):
+        return verdict("fail", f"no attestation that {DEPLOY_WORKFLOW} built it from that commit")
+    keep = tuple(running.get("volumes", [])) + tuple(allowed_diff)
+    changed = [line.split(" ", 1)[1] for line in running.get("diff", []) if " " in line]
+    outside = [p for p in changed if not any(p == k or p.startswith(k.rstrip("/") + "/") for k in keep)]
+    if outside:
+        return verdict("fail", f"{len(outside)} file(s) changed in the container outside its volumes")
+    gh = gh_verify(version["image"])
+    if gh is not None:
+        evidence["gh_attestation_verify"] = gh
+        public["gh_verified"] = gh["ok"]
+        if not gh["ok"]:
+            return verdict("fail", "gh attestation verify refused it")
+    return verdict("pass")
