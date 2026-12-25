@@ -71,6 +71,16 @@ class PublishedCode(unittest.TestCase):
         running = dict(running, diff=["C /data", "A /data/mailbox.db"])
         self.assertEqual(ba.check_published_code("mailbox", version, deploys, statements, running, config).verdict, "pass")
 
+    def test_the_folders_docker_makes_for_mounts_and_an_allowed_file_pass(self):
+        version, deploys, statements, running, config = load()
+        diff = ["C /run", "A /run/secrets", "A /run/secrets/account_key", "C /usr", "C /usr/sbin", "A /usr/sbin/docker-init"]
+        running = dict(running, diff=diff, volumes=["/data", "/run/secrets/account_key"])
+        check = lambda allowed: ba.check_published_code("mailbox", version, deploys, statements, running, config, allowed)
+        self.assertEqual(check(["/usr/sbin/docker-init"]).verdict, "pass")
+        self.assertEqual(check([]).verdict, "fail")
+        running = dict(running, diff=diff + ["A /run/collector"])
+        self.assertEqual(check(["/usr/sbin/docker-init"]).verdict, "fail")
+
     def test_another_workflow_isnt_attested(self):
         version, _, statements, _, _ = load()
         st = json.loads(json.dumps(statements[0]))

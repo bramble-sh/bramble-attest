@@ -191,7 +191,9 @@ def check_published_code(service, version, deploys, statements_, running, config
         return verdict("fail", f"no attestation that {DEPLOY_WORKFLOW} built it from that commit")
     keep = tuple(running.get("volumes", [])) + tuple(allowed_diff)
     changed = [line.split(" ", 1)[1] for line in running.get("diff", []) if " " in line]
-    outside = [p for p in changed if not any(p == k or p.startswith(k.rstrip("/") + "/") for k in keep)]
+    # A folder above a mount is one Docker made for it; the files under it get lines of their own.
+    outside = [p for p in changed if not any(p == k or p.startswith(k.rstrip("/") + "/") or k.startswith(p.rstrip("/") + "/")
+                                             for k in keep)]
     if outside:
         return verdict("fail", f"{len(outside)} file(s) changed in the container outside its volumes")
     gh = gh_verify(version["image"])
@@ -228,10 +230,10 @@ def privacy_checks(facts: dict, expected: dict) -> list:
     names = [c["name"] for c in facts.get("containers", [])]
     extra = [n for n in names if n not in expected.get("containers", {})]
     allowed = expected.get("host_processes", [])
-    host = [p["exe"] for p in facts.get("processes", []) if not p.get("container")]
+    host = [f"{p.get('unit', '?')} {p['exe']}" for p in facts.get("processes", []) if not p.get("container")]
     stray = sorted({e for e in host if not any(fnmatch.fnmatch(e, a) for a in allowed)})
     add("nothing else runs", not extra and not stray,
-        f"{len(extra)} container(s) and {len(stray)} host program(s) not expected",
+        "not expected: " + ", ".join(extra + stray),
         {"containers": names, "host_processes": sorted(set(host))},
         {"containers": len(names), "unexpected_containers": len(extra), "unexpected_host_programs": len(stray)})
 
@@ -256,16 +258,17 @@ def privacy_checks(facts: dict, expected: dict) -> list:
         {"logging": caddy.get("logging"), "access_logging": caddy.get("access_logging")},
         {"access_logging": bool(caddy.get("access_logging", True))})
 
-    schema = facts.get("mailbox_schema_sha256", "")
-    add("no undeclared fields", schema in expected.get("mailbox_schema_sha256", []),
-        "the mailbox's tables aren't a schema checks.md lists",
-        {"mailbox_schema_sha256": schema}, {"mailbox_schema_sha256": schema})
+    columns, listed = facts.get("mailbox_columns", {}), expected.get("mailbox_columns", {})
+    undeclared = sorted(f"{t}.{c}" for t, cs in columns.items() for c in cs if c not in listed.get(t, []))
+    add("no undeclared fields", bool(columns) and not undeclared,
+        f"columns expected.json doesn't list: {', '.join(undeclared)}" if undeclared else "the mailbox's columns weren't read",
+        {"mailbox_columns": columns}, {"undeclared": undeclared})
 
-    swept, young = facts.get("sweep_ran_today") is True, facts.get("messages_under_365_days") is True
-    add("delivered changes deleted", swept and young,
-        "the sweep didn't run today" if not swept else "a message is older than 365 days",
-        {"sweep_ran_today": swept, "messages_under_365_days": young},
-        {"sweep_ran_today": swept, "messages_under_365_days": young})
+    left, young = facts.get("expired_messages_left"), facts.get("messages_under_365_days") is True
+    add("delivered changes deleted", left == 0 and young,
+        f"{left} message(s) more than a day past their expiry" if left != 0 else "a message is older than 365 days",
+        {"expired_messages_left": left, "messages_under_365_days": young},
+        {"expired_messages_left": left, "messages_under_365_days": young})
 
     now = _ts(facts.get("host", {}).get("time", "1970-01-01T00:00:00"))
     dates = facts.get("backup_dates", [])

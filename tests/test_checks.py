@@ -49,19 +49,32 @@ class PrivacyChecks(unittest.TestCase):
         f["containers"].append(dict(f["containers"][0], name="tcpdump-1"))
         self.assertEqual(verdicts(f)["nothing else runs"], "fail")
 
-    def test_an_unexpected_host_process_fails(self):
+    def test_an_unexpected_host_process_fails_by_name(self):
         f = copy.deepcopy(GOOD)
-        f["processes"].append({"exe": "/usr/bin/tcpdump", "container": None})
-        self.assertEqual(verdicts(f)["nothing else runs"], "fail")
+        f["processes"].append({"exe": "/usr/bin/python3.13", "container": None, "unit": "collector.service"})
+        f["processes"].append({"exe": "/usr/bin/bash", "container": None, "unit": "session-12.scope"})
+        check = next(c for c in ba.privacy_checks(f, EXPECTED) if c.name == "nothing else runs")
+        self.assertEqual(check.verdict, "fail")
+        self.assertIn("collector.service /usr/bin/python3.13", check.reason)
+        self.assertNotIn("session-12.scope", check.reason)
 
-    def test_a_schema_not_in_expected_fails(self):
+    def test_a_column_or_table_expected_doesnt_list_fails_by_name(self):
         f = copy.deepcopy(GOOD)
-        f["mailbox_schema_sha256"] = "0" * 64
+        f["mailbox_columns"]["messages"].append("ip")
+        f["mailbox_columns"]["visits"] = ["addr"]
+        check = next(c for c in ba.privacy_checks(f, EXPECTED) if c.name == "no undeclared fields")
+        self.assertEqual(check.verdict, "fail")
+        self.assertIn("messages.ip", check.reason)
+        self.assertIn("visits.addr", check.reason)
+
+    def test_no_columns_read_fails(self):
+        f = copy.deepcopy(GOOD)
+        f["mailbox_columns"] = {}
         self.assertEqual(verdicts(f)["no undeclared fields"], "fail")
 
-    def test_a_sweep_that_didnt_run_fails(self):
+    def test_messages_left_past_their_expiry_fail(self):
         f = copy.deepcopy(GOOD)
-        f["sweep_ran_today"] = False
+        f["expired_messages_left"] = 2
         self.assertEqual(verdicts(f)["delivered changes deleted"], "fail")
 
     def test_a_backup_15_days_old_fails(self):

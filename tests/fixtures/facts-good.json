@@ -71,6 +71,7 @@
  "daemon_logging": {
   "log-driver": "json-file"
  },
+ "expired_messages_left": 0,
  "host": {
   "kernel": "6.12.0",
   "time": "2026-12-24T23:00:00Z",
@@ -108,7 +109,16 @@
    }
   }
  },
- "mailbox_schema_sha256": "aeb8143b02bb8e0e2c8ce9fc5636287efa13758057c6788a0980c5686396ea39",
+ "mailbox_columns": {
+  "messages": [
+   "mailbox_id",
+   "id",
+   "sender",
+   "size",
+   "created_at",
+   "expires_at"
+  ]
+ },
  "messages_under_365_days": true,
  "nft_ruleset": {
   "nftables": [
@@ -129,13 +139,13 @@
  "processes": [
   {
    "container": null,
-   "exe": "/usr/sbin/sshd"
+   "exe": "/usr/sbin/sshd",
+   "unit": "ssh.service"
   },
   {
    "container": "mailbox-mailbox-1",
    "exe": "/usr/local/bin/node"
   }
  ],
- "sweep_ran_today": true,
  "version": 1
 }

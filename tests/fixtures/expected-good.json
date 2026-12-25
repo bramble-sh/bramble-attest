@@ -14,14 +14,22 @@
   }
  },
  "host_processes": [
-  "/usr/sbin/sshd"
+  "ssh.service /usr/sbin/sshd",
+  "session-*.scope /usr/bin/bash"
  ],
  "journal_address_units": [
   "ssh.service",
   "sshd-session",
   "session-*.scope"
  ],
- "mailbox_schema_sha256": [
-  "aeb8143b02bb8e0e2c8ce9fc5636287efa13758057c6788a0980c5686396ea39"
- ]
+ "mailbox_columns": {
+  "messages": [
+   "mailbox_id",
+   "id",
+   "sender",
+   "size",
+   "created_at",
+   "expires_at"
+  ]
+ }
 }
