@@ -59,6 +59,26 @@ class Check:
             raise ValueError(f"{self.name}: verdict {self.verdict!r} is none of {VERDICTS}")
 
 
+def _fit(public: dict) -> dict:
+    """The public facts within what app1's appender keeps: short keys and strings, at most 32 in a
+    list or map (with how many there were), at most 16 facts."""
+    out = {}
+    for k, v in list(public.items())[:12]:
+        k = str(k)[:64]
+        if isinstance(v, str):
+            v = v[:200]
+        elif isinstance(v, list):
+            if len(v) > 32:
+                out[f"{k}_count"[:64]] = len(v)
+            v = [x[:200] if isinstance(x, str) else x for x in v[:32]]
+        elif isinstance(v, dict):
+            if len(v) > 32:
+                out[f"{k}_count"[:64]] = len(v)
+            v = {str(a)[:64]: (b[:200] if isinstance(b, str) else b) for a, b in sorted(v.items())[:32]}
+        out[k] = v
+    return dict(list(out.items())[:16])
+
+
 def result_entry(checks, key_hex: str, report_sha: str, script_commit: str, now: str) -> dict:
     """What's published: each check's verdict and a fingerprint of its facts, never the facts."""
     return {
@@ -70,9 +90,9 @@ def result_entry(checks, key_hex: str, report_sha: str, script_commit: str, now:
             {
                 "name": c.name,
                 "verdict": c.verdict,
-                "reason": c.reason,
+                "reason": c.reason if len(c.reason) <= 300 else c.reason[:297] + "...",
                 "fingerprint": fingerprint(c.evidence),
-                "public": c.public,
+                "public": _fit(c.public),
             }
             for c in checks
         ],
@@ -108,10 +128,18 @@ DEPLOY_WORKFLOW = ".github/workflows/server-deploy.yml"
 MAIN = "refs/heads/main"
 
 
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):  # an answer can't send this machine anywhere else
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirects)
+
+
 def fetch(url: str, headers=None) -> bytes:
-    """Every network read but SSH and Sigsum's goes through here."""
+    """Every network read but SSH and Sigsum's goes through here. A redirect is refused."""
     req = urllib.request.Request(url, headers={"User-Agent": "bramble-attest", **(headers or {})})
-    with urllib.request.urlopen(req, timeout=30) as r:
+    with _OPENER.open(req, timeout=30) as r:
         return r.read()
 
 
@@ -183,6 +211,9 @@ def check_published_code(service, version, deploys, statements_, running, config
     def verdict(v, reason=""):
         return Check(name, v, reason, evidence, public)
 
+    # Nothing is fetched or verified for an image anywhere else.
+    if not re.fullmatch(rf"ghcr\.io/bramble-sh/{service}@sha256:[0-9a-f]{{64}}", str(version.get("image", ""))):
+        return verdict("fail", "/version names an image outside bramble-sh's registry")
     if not digest:
         return verdict("fail", "/version names no image by digest")
     if version_before is not None and digest_of(version_before.get("image", "")) != digest:
@@ -609,9 +640,11 @@ class SSHError(Exception):
 
 def ssh(cfg: Config, request: str, stdin: bytes = b"") -> bytes:
     p = subprocess.run(
-        ["ssh", "-o", f"UserKnownHostsFile={HOST_KEYS}", "-o", "StrictHostKeyChecking=yes",
-         "-o", "HostKeyAlias=bramble-app1", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
-         "-i", os.path.expanduser(cfg.key_path), f"{cfg.user}@{SSH_HOST}", request],
+        # None of the volunteer's own config: an agent forwarded to a box gone bad would sign for it.
+        ["ssh", "-F", "/dev/null", "-a", "-x", "-T", "-o", "ClearAllForwardings=yes", "-o", "UpdateHostKeys=no",
+         "-o", "GlobalKnownHostsFile=/dev/null", "-o", f'UserKnownHostsFile="{HOST_KEYS}"',
+         "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=bramble-app1", "-o", "IdentitiesOnly=yes",
+         "-o", "BatchMode=yes", "-i", os.path.expanduser(cfg.key_path), f"{cfg.user}@{SSH_HOST}", request],
         input=stdin, capture_output=True, timeout=180,
     )
     if p.returncode != 0:
@@ -648,6 +681,8 @@ def versions_now() -> dict:
 
 def _published_code(service: str, facts: dict, expected: dict, version_before=None) -> Check:
     version = _json(f"https://{service}.bramble.sh/version")
+    if not isinstance(version, dict) or not isinstance(version.get("image"), str):
+        raise ValueError(f"{service}'s /version isn't the shape it should be")
     deploys = [json.loads(l) for l in fetch(DEPLOYS).decode().splitlines() if l.strip()]
     digest = digest_of(version.get("image", ""))
     api = _json(f"https://api.github.com/repos/{REPO}/attestations/{digest}",
@@ -671,16 +706,20 @@ def run_checks(facts: dict, challenge: bytes, expected: dict, cfg: Config, befor
             der, peer = served_cert(host)
             out.append(check_same_machine(host, der, base64.b64decode(mine.get("der", "")),
                                           base64.b64decode(mine.get("signature", "")), challenge, peer))
-        except (OSError, ssl.SSLError, ValueError) as e:
+        except Exception as e:  # noqa: BLE001 (what app1 or the network says can't stop a run)
             out.append(Check(f"the same machine serves {host}", "could not check", f"couldn't reach {host}",
                              {"error": str(e)[:300]}, {}))
     for service in SERVICES:
         try:
             out.append(_published_code(service, facts, expected, (before or {}).get(service)))
-        except (OSError, ValueError, KeyError) as e:
+        except Exception as e:  # noqa: BLE001
             out.append(Check(f"{service} runs the published code", "could not check",
-                             "GitHub, the registry or the service didn't answer", {"error": str(e)[:300]}, {}))
-    return out + privacy_checks(facts, expected)
+                             "GitHub, the registry or the service didn't answer as expected", {"error": str(e)[:300]}, {}))
+    try:
+        return out + privacy_checks(facts, expected)
+    except Exception as e:  # noqa: BLE001
+        return out + [Check("app1 answers", "could not check", "app1's report isn't the shape it should be",
+                            {"error": str(e)[:300]}, {})]
 
 
 def script_commit() -> str:
@@ -708,6 +747,11 @@ def _records(path: str) -> list:
 
 def _result_sha(line: dict) -> str:
     return hashlib.sha256(canonical(line["result"])).hexdigest()
+
+
+# Refusals worth trying again on a later run: a box answering with another key (perhaps someone on
+# the network path, once), a clock ahead of app1's. The rest (the line's shape) never change.
+RETRYABLE = ("app1's SSH host key", "refused: its time is in the future")
 
 
 def refused_for_good(e: SSHError) -> str:
@@ -765,7 +809,8 @@ def heal(cfg: Config, log: str) -> int:
     sent = 0
     for r in records:
         line = lines.get(r.get("published", ""))
-        if line and "app1" not in r and canonical(line).decode() not in public:
+        later = "app1" not in r or r["app1"].startswith(RETRYABLE)
+        if line and later and canonical(line).decode() not in public:
             try:
                 ssh(cfg, "append", canonical(line) + b"\n")
             except (SSHError, OSError):

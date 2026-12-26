@@ -124,6 +124,14 @@ class Run(unittest.TestCase):
         self.assertEqual(ba.main([], self.env), 0)
         self.assertEqual(len(self.submits), 1)
 
+    def test_a_line_refused_for_the_host_key_is_sent_again_on_a_later_run(self):
+        self.append_error = ba.SSHError(255, "Host key verification failed.")
+        ba.main([], self.env)
+        self.append_error = None
+        self.checks = [ba.Check("no request logs", "fail", "1 log file(s)", {}, {})]
+        ba.main([], self.env)
+        self.assertEqual(len(self.public), 2)
+
     def test_a_line_app1_refuses_for_good_is_recorded_and_the_next_one_goes(self):
         self.append_error = ba.SSHError(1, "refused: over 64 KiB")
         ba.main([], self.env)

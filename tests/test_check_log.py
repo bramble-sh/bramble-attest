@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -86,11 +87,28 @@ class CheckLog(unittest.TestCase):
         problems = cl.check_log([entry], [leaf], self.volunteers)
         self.assertTrue(any("no volunteer" in p for p in problems), problems)
 
-    def test_a_volunteers_entries_going_back_in_time_is_a_problem(self):
+    def test_entries_out_of_time_order_are_fine(self):
+        # A result lost in a restore is sent again after newer ones.
         later, l1 = self.alice.publish("2026-12-26T07:00:00Z", 12)
         earlier, l2 = self.alice.publish("2026-12-25T07:00:00Z", 13)
-        problems = cl.check_log([later, earlier], [l1, l2], self.volunteers)
-        self.assertTrue(any("before" in p for p in problems), problems)
+        self.assertEqual(cl.check_log([later, earlier], [l1, l2], self.volunteers), [])
+
+    def test_an_acknowledged_gap_is_no_problem(self):
+        _, hidden = self.alice.publish("2026-12-26T07:00:00Z", 40)
+        with unittest.mock.patch.dict(cl.ACKNOWLEDGED, {(hidden["log"], 40): "a test"}):
+            self.assertEqual(cl.check_log([], [hidden], self.volunteers), [])
+
+    def test_a_tree_head_cosigned_more_than_a_day_ago_is_refused(self):
+        key = dict(ba.SIGSUM_LOGS)["https://seasalp.glasklar.is"]
+        head = cl.parse_tree_head((FX / "seasalp-tree-head.txt").read_text())
+        newest = max(t for _, t, _ in head["cosignatures"])
+        cl.verify_tree_head(key, head, now=newest + 3600)
+        with self.assertRaises(cl.LogError):
+            cl.verify_tree_head(key, head, now=newest + 2 * 86400)
+
+    def test_a_line_separator_inside_a_line_doesnt_split_it(self):
+        entries, problems = cl.read_app1('{"a": "x\u2028y"}\n')
+        self.assertEqual((len(entries), problems), (1, []))
 
     def test_a_retired_volunteers_results_are_still_theirs(self):
         entry, leaf = self.alice.publish("2026-12-25T07:00:00Z", 12)
