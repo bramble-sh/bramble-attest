@@ -138,9 +138,11 @@ class Logs(unittest.TestCase):
         text = (FX / "seasalp-tree-head.txt").read_text()
         key = dict(ba.SIGSUM_LOGS)["https://seasalp.glasklar.is"]
         head = cl.parse_tree_head(text)
-        cl.verify_tree_head(key, head)
+        # As it was checked a minute after it was cosigned: the saved head ages, the clock doesn't.
+        now = max(time for _, time, _ in head["cosignatures"]) + 60
+        cl.verify_tree_head(key, head, now)
         with self.assertRaises(cl.LogError):
-            cl.verify_tree_head(key, dict(head, size=head["size"] + 1))
+            cl.verify_tree_head(key, dict(head, size=head["size"] + 1), now)
 
 
 if __name__ == "__main__":
