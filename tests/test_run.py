@@ -31,14 +31,22 @@ class Run(unittest.TestCase):
             mock.patch.object(ba, "run_checks", side_effect=lambda *a: self.checks),
             mock.patch.object(ba, "submit", side_effect=self._submit),
             mock.patch.object(ba, "inclusion_proof", return_value={"leaf_index": 1}),
+            mock.patch.object(ba, "versions_now", return_value={}),
+            mock.patch.object(ba, "public_log", side_effect=lambda: list(self.public)),
         ]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
         self.refuse = False
+        self.public = []  # app1's public log, as fetched
+        self.append_error = None
 
     def _ssh(self, cfg, request, stdin=b""):
         self.ssh_calls.append((request, stdin))
+        if request == "append":
+            if self.append_error:
+                raise self.append_error
+            self.public.append(stdin.decode().strip())
         return b"{}" if request.startswith("report ") else b"ok\n"
 
     def _submit(self, log, message, sig, pub, token):
@@ -100,17 +108,64 @@ class Run(unittest.TestCase):
             self.assertEqual(ba.main([], self.env), 3)
         self.assertEqual(self.ssh_calls, [])
 
-    def test_a_changed_host_key_is_a_published_fail(self):
+    def test_a_changed_host_key_is_a_fail_on_sigsum_that_doesnt_block_the_next_results(self):
+        changed = ba.SSHError(255, "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.")
+
         def ssh(cfg, request, stdin=b""):
             self.ssh_calls.append((request, stdin))
-            if request.startswith("report "):
-                raise ba.SSHError(255, "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @")
-            return b"ok\n"
+            raise changed
         with mock.patch.object(ba, "ssh", side_effect=ssh):
             self.assertEqual(ba.main([], self.env), 1)
+        self.assertEqual(len(self.submits), 1)
+        (published,) = [r for r in self.log() if "published" in r]
+        self.assertIn("host key", published["app1"])
+        # app1 is itself again: only the new result is sent, the earlier one isn't stuck in front of it.
+        self.submits = []
+        self.assertEqual(ba.main([], self.env), 0)
+        self.assertEqual(len(self.submits), 1)
+
+    def test_a_line_app1_refuses_for_good_is_recorded_and_the_next_one_goes(self):
+        self.append_error = ba.SSHError(1, "refused: over 64 KiB")
+        ba.main([], self.env)
+        self.append_error = None
+        self.submits = []
+        # Another result: two runs in one second with the same checks make the very same one.
+        self.checks = [ba.Check("no request logs", "fail", "1 log file(s)", {}, {})]
+        ba.main([], self.env)
+        self.assertEqual(len(self.submits), 1)
+        self.assertEqual(sorted("app1" in r for r in self.log() if "published" in r), [False, True])
+
+    def test_a_dropped_connection_keeps_the_result_for_the_next_run(self):
+        self.append_error = ba.SSHError(255, "Connection closed by 62.83.122.140 port 22")
+        ba.main([], self.env)
+        self.assertEqual([self.kind(r) for r in self.log()], ["pending"])
+
+    def test_a_result_lost_from_app1s_log_is_sent_again(self):
+        ba.main([], self.env)
+        self.public = []  # app1 restored from last night's backup
+        self.checks = [ba.Check("no request logs", "fail", "1 log file(s)", {}, {})]
+        ba.main([], self.env)
+        appended = [c[1] for c in self.ssh_calls if c[0] == "append"]
+        self.assertEqual(len(appended), 3)
+        self.assertEqual(appended[0], appended[2])
+
+    def test_a_report_that_isnt_json_is_a_published_could_not_check(self):
+        def ssh(cfg, request, stdin=b""):
+            if request.startswith("report "):
+                self.ssh_calls.append((request, stdin))
+                return b"<html>oops"
+            return self._ssh(cfg, request, stdin)
+        with mock.patch.object(ba, "ssh", side_effect=ssh):
+            self.assertEqual(ba.main([], self.env), 2)
         (append,) = [c for c in self.ssh_calls if c[0] == "append"]
         checks = json.loads(append[1])["result"]["checks"]
-        self.assertEqual([(c["name"], c["verdict"]) for c in checks], [("the pinned SSH host key", "fail")])
+        self.assertEqual([(c["name"], c["verdict"]) for c in checks], [("app1 answers", "could not check")])
+
+    def test_the_challenge_is_kept_with_the_report(self):
+        ba.main([], self.env)
+        (pending,) = [r for r in self.log() if "pending" in r]
+        report_call = next(c for c in self.ssh_calls if c[0].startswith("report "))
+        self.assertEqual(pending["challenge"], report_call[0].split()[1])
 
 
 class Wiring(unittest.TestCase):

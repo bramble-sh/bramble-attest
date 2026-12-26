@@ -14,6 +14,7 @@ import base64
 import datetime
 import fnmatch
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -169,8 +170,10 @@ def gh_verify(image: str):
     return {"ok": p.returncode == 0, "output": (p.stdout + p.stderr)[-2000:]}
 
 
-def check_published_code(service, version, deploys, statements_, running, config, allowed_diff=()) -> Check:
-    """The container serving `service` runs the newest attested deploy, unchanged."""
+def check_published_code(service, version, deploys, statements_, running, config, allowed_diff=(),
+                         version_before=None) -> Check:
+    """The container serving `service` runs the newest attested deploy, unchanged. `version_before`
+    is /version as read before app1's report: a change between the two reads is a deploy landing."""
     name = f"{service} runs the published code"
     digest = digest_of(version.get("image", ""))
     evidence = {"version": version, "running": running, "config_digest": config}
@@ -182,12 +185,17 @@ def check_published_code(service, version, deploys, statements_, running, config
 
     if not digest:
         return verdict("fail", "/version names no image by digest")
+    if version_before is not None and digest_of(version_before.get("image", "")) != digest:
+        return verdict("could not check", "deploy in progress")
     if newest is None:
         return verdict("fail", f"the deploys log has no deploy of {service}")
     if digest != digest_of(newest["image"]):
         if any(digest == digest_of(d.get("image", "")) for d in deploys if d.get("service") == service):
             return verdict("fail", "it runs an older deploy, not the newest")
-        return verdict("could not check", "deploy in progress")
+        # server-deploy.yml attests an image before it deploys it, and logs it after.
+        if any(attested(st, digest, version.get("commit", "")) for st in statements_):
+            return verdict("could not check", "deploy in progress")
+        return verdict("fail", "it runs an image no deploy recorded and GitHub didn't attest")
     if newest.get("commit") != version.get("commit"):
         return verdict("fail", "/version's commit isn't the deploy's")
     if digest_of(running.get("repo_digest", "")) != digest:
@@ -203,12 +211,12 @@ def check_published_code(service, version, deploys, statements_, running, config
                                              for k in keep)]
     if outside:
         return verdict("fail", f"{len(outside)} file(s) changed in the container outside its volumes")
+    # gh's own check is a second opinion, kept with the evidence: it fails for reasons of its own
+    # (not signed in, offline), and the attestation above has already been checked.
     gh = gh_verify(version["image"])
     if gh is not None:
         evidence["gh_attestation_verify"] = gh
         public["gh_verified"] = gh["ok"]
-        if not gh["ok"]:
-            return verdict("fail", "gh attestation verify refused it")
     return verdict("pass")
 
 
@@ -227,6 +235,10 @@ def _has_key(obj, keys) -> bool:
     return False
 
 
+# Log drivers that keep a container's log on app1, where the counts above read it.
+KEPT_HERE = {"json-file", "local", "none"}
+
+
 def privacy_checks(facts: dict, expected: dict) -> list:
     """One check per privacy promise the report can back (checks.md)."""
     out = []
@@ -234,30 +246,46 @@ def privacy_checks(facts: dict, expected: dict) -> list:
     def add(name, ok, reason, evidence, public):
         out.append(Check(name, "pass" if ok else "fail", "" if ok else reason, evidence, public))
 
-    names = [c["name"] for c in facts.get("containers", [])]
-    extra = [n for n in names if n not in expected.get("containers", {})]
+    containers, listed = facts.get("containers", []), expected.get("containers", {})
+    names = [c["name"] for c in containers]
+    extra = [n for n in names if n not in listed]
+    # Where expected.json pins an image, the container runs that one.
+    swapped = [c["name"] for c in containers if listed.get(c["name"], {}).get("repo_digest")
+               and c.get("repo_digest") != listed[c["name"]]["repo_digest"]]
     allowed = expected.get("host_processes", [])
     host = [f"{p.get('unit', '?')} {p['exe']}" for p in facts.get("processes", []) if not p.get("container")]
     stray = sorted({e for e in host if not any(fnmatch.fnmatch(e, a) for a in allowed)})
-    add("nothing else runs", not extra and not stray,
-        "not expected: " + ", ".join(extra + stray),
-        {"containers": names, "host_processes": sorted(set(host))},
-        {"containers": len(names), "unexpected_containers": len(extra), "unexpected_host_programs": len(stray)})
+    # Published: containers by name, host programs only counted (which runs maps the server).
+    parts = extra + [f"{n} on another image" for n in swapped] + ([f"{len(stray)} host program(s)"] if stray else [])
+    add("nothing else runs", not parts, "not expected: " + ", ".join(parts),
+        {"containers": names, "host_processes": sorted(set(host)), "unexpected": extra + swapped + stray},
+        {"containers": len(names), "unexpected_containers": len(extra), "other_images": len(swapped),
+         "unexpected_host_programs": len(stray), "images": {c["name"]: c.get("image_id", "") for c in containers}})
 
     counts = facts.get("log_counts", {})
     noisy = [n for n, c in counts.get("containers", {}).items() if c.get("addresses") or c.get("requests")]
-    units = expected.get("journal_address_units", [])
+    matches = lambda name, patterns: any(fnmatch.fnmatch(name, p) for p in patterns)  # noqa: E731
+    units, request_units = expected.get("journal_address_units", []), expected.get("journal_request_units", [])
     journal = counts.get("journal", {})
-    other = [u for u, c in journal.items()
-             if (c.get("addresses") or c.get("requests")) and not any(fnmatch.fnmatch(u, p) for p in units)]
-    files = facts.get("access_logs", [])
-    add("no request logs", not noisy and not other and not files,
-        f"addresses or requests in {len(noisy)} container log(s), {len(other)} journal unit(s), {len(files)} access log file(s)",
-        {"log_counts": counts, "access_logs": files},
+    other = [u for u, c in journal.items() if not matches(u, units) and (
+        c.get("addresses") or (c.get("requests") and not matches(u, request_units)))]
+    allowed_files = expected.get("log_files_with_addresses", [])
+    files = facts.get("log_files", {})
+    noisy_files = [p for p, c in files.items() if "access" in os.path.basename(p)
+                   or ((c.get("addresses") or c.get("requests")) and not matches(p, allowed_files))]
+    # A driver that sends logs off the box (syslog, gelf, fluentd...) would keep them where no count reaches.
+    drivers = [c.get("log_driver", "") for c in facts.get("containers", [])]
+    drivers.append(facts.get("daemon_logging", {}).get("log-driver", "json-file"))
+    away = sorted({d for d in drivers if d not in KEPT_HERE})
+    parts = [f"{n} {what}" for n, what in ((len(noisy), "container log(s)"), (len(other), "journal unit(s)"),
+                                            (len(noisy_files), "log file(s)")) if n]
+    reason = ("addresses or requests in " + ", ".join(parts) if parts else "") + (
+        ("; " if parts else "") + "logs sent off the box by " + ", ".join(away) if away else "")
+    add("no request logs", not parts and not away, reason,
+        {"log_counts": counts, "log_files": files, "log_drivers": drivers},
         {"container_logs_with_addresses": len(noisy), "other_journal_units_with_addresses": len(other),
-         "access_log_files": len(files),
-         "ssh_journal_lines_with_addresses": sum(c.get("addresses", 0) for u, c in journal.items()
-                                                 if any(fnmatch.fnmatch(u, p) for p in units))})
+         "log_files_with_addresses": len(noisy_files), "log_drivers_elsewhere": len(away),
+         "ssh_journal_lines_with_addresses": sum(c.get("addresses", 0) for u, c in journal.items() if matches(u, units))})
 
     caddy = facts.get("caddy", {})
     add("caddy logs no requests", not caddy.get("access_logging", True),
@@ -284,7 +312,7 @@ def privacy_checks(facts: dict, expected: dict) -> list:
         {"backup_dates": dates}, {"backups": len(dates), "oldest_days": round(oldest, 1)})
 
     rules = facts.get("nft_ruleset", {})
-    copying = _has_key(rules, {"dup", "fwd", "log"})
+    copying = _has_key(rules, {"dup", "fwd", "log", "queue"})
     add("no packet copying", not copying, "a firewall rule copies or logs packets",
         {"nft_ruleset": rules}, {"copies_or_logs_packets": copying})
     return out
@@ -300,12 +328,31 @@ def challenge_message(host: str, challenge: bytes) -> bytes:
     return CHALLENGE_CONTEXT + host.encode() + b"\x00" + challenge
 
 
-def served_cert(host: str) -> bytes:
-    """The certificate `host` serves to anyone, DER."""
-    ctx = ssl.create_default_context()
-    with socket.create_connection((host, 443), timeout=20) as raw:
+# Cloudflare's published ranges (https://www.cloudflare.com/ips/): a name answering from one is
+# behind the emergency proxy, whatever certificate the edge shows.
+CLOUDFLARE_RANGES = (
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18",
+    "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17",
+    "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32",
+    "2a06:98c0::/29", "2c0f:f248::/32",
+)
+
+
+def cloudflare_address(ip: str) -> bool:
+    try:
+        a = ipaddress.ip_address(ip.split("%")[0])
+    except ValueError:
+        return False
+    return any(a in ipaddress.ip_network(r) for r in CLOUDFLARE_RANGES if ipaddress.ip_network(r).version == a.version)
+
+
+def served_cert(host: str, port: int = 443, context=None):
+    """The certificate `host` serves to anyone, DER, and the address that served it."""
+    ctx = context or ssl.create_default_context()
+    with socket.create_connection((host, port), timeout=20) as raw:
         with ctx.wrap_socket(raw, server_hostname=host) as tls:
-            return tls.getpeercert(binary_form=True)
+            return tls.getpeercert(binary_form=True), tls.getpeername()[0]
 
 
 def _openssl(args, data: bytes = b"") -> subprocess.CompletedProcess:
@@ -318,10 +365,13 @@ def behind_cloudflare(issuer: str) -> bool:
     return re.search(r'(?:^|[/,=\s])O\s*=\s*"?Cloudflare\b', issuer) is not None
 
 
-def check_same_machine(host, served_der: bytes, report_cert_der: bytes, signature: bytes, challenge: bytes) -> Check:
+def check_same_machine(host, served_der: bytes, report_cert_der: bytes, signature: bytes, challenge: bytes,
+                       peer: str = "") -> Check:
     name = f"the same machine serves {host}"
     public = {"cert_sha256": hashlib.sha256(served_der).hexdigest()}
-    evidence = dict(public, report_cert_sha256=hashlib.sha256(report_cert_der).hexdigest())
+    evidence = dict(public, report_cert_sha256=hashlib.sha256(report_cert_der).hexdigest(), peer=peer)
+    if peer and cloudflare_address(peer):
+        return Check(name, "could not check", "behind the emergency proxy", evidence, public)
     with tempfile.TemporaryDirectory() as d:
         cert = os.path.join(d, "served.pem")
         with open(cert, "w") as f:
@@ -540,7 +590,10 @@ def inclusion_proof(log_url: str, leaf_hash_: bytes, timeout_s: int = 120) -> di
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOST_KEYS = os.path.join(HERE, "app1_host_keys")
-SSH_HOST = "mailbox.bramble.sh"  # the name being checked; its keys are pinned as bramble-app1
+# app1, by a name the emergency proxy never covers (TURN can't go through it); its keys are pinned
+# as bramble-app1. The names being checked (HOSTS) may be proxied: then they can't be checked.
+SSH_HOST = "turn.bramble.sh"
+PUBLIC_LOG = "https://bramble.sh/attest/log.jsonl"
 HOSTS = ("mailbox.bramble.sh", "relay.bramble.sh")
 SERVICES = {"mailbox": "mailbox-mailbox-1", "relay": "relay-relay-1"}
 DEPLOYS = f"https://raw.githubusercontent.com/{REPO}/deploys/deploys.jsonl"
@@ -582,7 +635,18 @@ def _json(url: str, headers=None, missing=None):
         raise
 
 
-def _published_code(service: str, facts: dict, expected: dict) -> Check:
+def versions_now() -> dict:
+    """Each service's /version, read before app1's report, so a deploy landing meanwhile shows."""
+    out = {}
+    for service in SERVICES:
+        try:
+            out[service] = _json(f"https://{service}.bramble.sh/version")
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def _published_code(service: str, facts: dict, expected: dict, version_before=None) -> Check:
     version = _json(f"https://{service}.bramble.sh/version")
     deploys = [json.loads(l) for l in fetch(DEPLOYS).decode().splitlines() if l.strip()]
     digest = digest_of(version.get("image", ""))
@@ -596,22 +660,23 @@ def _published_code(service: str, facts: dict, expected: dict) -> Check:
 
     allowed = expected.get("containers", {}).get(SERVICES[service], {}).get("allowed_diff", [])
     return check_published_code(service, version, deploys, statements(api), running(facts, service),
-                                config_digest(manifest(digest), manifest), allowed)
+                                config_digest(manifest(digest), manifest), allowed, version_before)
 
 
-def run_checks(facts: dict, challenge: bytes, expected: dict, cfg: Config) -> list:
+def run_checks(facts: dict, challenge: bytes, expected: dict, cfg: Config, before=None) -> list:
     out = []
     for host in HOSTS:
         try:
             mine = facts.get("certs", {}).get(host, {})
-            out.append(check_same_machine(host, served_cert(host), base64.b64decode(mine.get("der", "")),
-                                          base64.b64decode(mine.get("signature", "")), challenge))
+            der, peer = served_cert(host)
+            out.append(check_same_machine(host, der, base64.b64decode(mine.get("der", "")),
+                                          base64.b64decode(mine.get("signature", "")), challenge, peer))
         except (OSError, ssl.SSLError, ValueError) as e:
             out.append(Check(f"the same machine serves {host}", "could not check", f"couldn't reach {host}",
                              {"error": str(e)[:300]}, {}))
     for service in SERVICES:
         try:
-            out.append(_published_code(service, facts, expected))
+            out.append(_published_code(service, facts, expected, (before or {}).get(service)))
         except (OSError, ValueError, KeyError) as e:
             out.append(Check(f"{service} runs the published code", "could not check",
                              "GitHub, the registry or the service didn't answer", {"error": str(e)[:300]}, {}))
@@ -645,24 +710,68 @@ def _result_sha(line: dict) -> str:
     return hashlib.sha256(canonical(line["result"])).hexdigest()
 
 
+def refused_for_good(e: SSHError) -> str:
+    """Why app1 will never take this line, or "" when trying again may work."""
+    if "IDENTIFICATION HAS CHANGED" in e.stderr or "Host key verification failed" in e.stderr:
+        return "app1's SSH host key isn't the pinned one"
+    if e.code == 1 and "refused" in e.stderr:
+        return e.stderr.strip().splitlines()[-1][:200]
+    return ""
+
+
 def publish_pending(cfg: Config, log: str, pubkey: bytes) -> int:
-    """Sigsum first, then app1's log, oldest first; stops at the first refusal. Returns how many."""
+    """Sigsum first, then app1's log, oldest first. A line app1 refuses for good (or a box with
+    another host key) is recorded as on Sigsum only, so it never blocks the ones after it; anything
+    else that fails keeps the rest for the next run. Returns how many reached Sigsum."""
     records = _records(log)
     done = {r["published"] for r in records if "published" in r}
     pending = [r["pending"] for r in records if "pending" in r and _result_sha(r["pending"]) not in done]
     count = 0
     for line in pending:
         rb, sig = canonical(line["result"]), bytes.fromhex(line["signature"])
+        record = {"published": _result_sha(line)}
         try:
             submit(SIGSUM_LOGS[0][0], leaf_message(rb), sig, pubkey, cfg.token)
-            proof = inclusion_proof(SIGSUM_LOGS[0][0], leaf_hash(leaf_checksum(rb), sig, pubkey))
+            record["proof"] = inclusion_proof(SIGSUM_LOGS[0][0], leaf_hash(leaf_checksum(rb), sig, pubkey))
             ssh(cfg, "append", canonical(line) + b"\n")
-        except (SigsumRefused, SSHError, OSError) as e:
+        except SSHError as e:
+            why = refused_for_good(e)
+            if not why:
+                print(f"bramble-attest: not published yet, kept for the next run: {e}", file=sys.stderr)
+                break
+            print(f"bramble-attest: on Sigsum, but app1's log refused it: {why}", file=sys.stderr)
+            record["app1"] = why
+        except (SigsumRefused, OSError) as e:
             print(f"bramble-attest: not published yet, kept for the next run: {e}", file=sys.stderr)
             break
-        _append(log, {"published": _result_sha(line), "proof": proof})
+        _append(log, record)
         count += 1
     return count
+
+
+def public_log() -> list:
+    return fetch(PUBLIC_LOG).decode().splitlines()
+
+
+def heal(cfg: Config, log: str) -> int:
+    """Sends app1 again any result published from here that its public log lacks: a restore from
+    the night's backup loses the lines appended since, and the appender keeps a line only once."""
+    records = _records(log)
+    lines = {_result_sha(r["pending"]): r["pending"] for r in records if "pending" in r}
+    try:
+        public = set(public_log())
+    except (OSError, ValueError):
+        return 0
+    sent = 0
+    for r in records:
+        line = lines.get(r.get("published", ""))
+        if line and "app1" not in r and canonical(line).decode() not in public:
+            try:
+                ssh(cfg, "append", canonical(line) + b"\n")
+            except (SSHError, OSError):
+                break
+            sent += 1
+    return sent
 
 
 def exit_code(checks) -> int:
@@ -677,28 +786,39 @@ def main(argv, env) -> int:
         sock = env.get("SSH_AUTH_SOCK", "")
         if not sock or not agent_has_key(pubkey, sock):
             raise ConfigError(f"your SSH agent doesn't hold {cfg.key_path}: add it to the agent first")
-    except (ConfigError, KeyError, OSError, AgentError) as e:
+    except (ConfigError, KeyError, OSError, AgentError, ValueError, struct.error) as e:
         print(f"bramble-attest: {e}", file=sys.stderr)
         return 3
     log = local_log(env)
     challenge = os.urandom(32)
     report, facts = b"", {}
+    before = versions_now()
     try:
         report = ssh(cfg, f"report {challenge.hex()}")
         facts = json.loads(report)
         with open(os.path.join(HERE, "expected.json")) as f:
-            checks = run_checks(facts, challenge, json.load(f), cfg)
+            checks = run_checks(facts, challenge, json.load(f), cfg, before)
     except SSHError as e:
         if "IDENTIFICATION HAS CHANGED" in e.stderr or "Host key verification failed" in e.stderr:
             checks = [Check("the pinned SSH host key", "fail", "app1's SSH host key isn't the one this repo pins",
                             {"ssh": e.stderr[-500:]}, {})]
         else:
             checks = [Check("app1 answers", "could not check", "app1 didn't answer over SSH", {"ssh": e.stderr[-500:]}, {})]
+    except (ValueError, subprocess.TimeoutExpired) as e:
+        checks = [Check("app1 answers", "could not check", "app1's report couldn't be read or took too long",
+                        {"error": str(e)[:300]}, {})]
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     entry = result_entry(checks, pubkey.hex(), hashlib.sha256(report).hexdigest(), script_commit(), now)
-    signature = agent_sign(signed_data(canonical(entry)), pubkey, sock)
-    _append(log, {"pending": {"result": entry, "key": pubkey.hex(), "signature": signature.hex()}, "report": facts})
+    try:
+        signature = agent_sign(signed_data(canonical(entry)), pubkey, sock)
+    except (AgentError, OSError) as e:
+        print(f"bramble-attest: your SSH agent didn't sign the result, so nothing was published: {e}", file=sys.stderr)
+        return 3
+    # The challenge too: with it, anyone shown the report can check app1's signatures in it again.
+    _append(log, {"pending": {"result": entry, "key": pubkey.hex(), "signature": signature.hex()},
+                  "report": facts, "challenge": challenge.hex()})
     published = publish_pending(cfg, log, pubkey)
+    heal(cfg, log)
     for c in checks:
         print(f"{c.verdict:16} {c.name}{': ' + c.reason if c.reason else ''}")
     print(f"published {published} result(s); your log: {log}")

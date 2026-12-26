@@ -14,18 +14,22 @@
   },
   "coturn-coturn-1": {
    "allowed_diff": [],
+   "repo_digest": "coturn/coturn@sha256:a00afb5b4890de4df22bbe70379c6b316685dffee297d53cac1271dcb91fab93",
    "source": "the coturn project's image, pinned by digest"
   },
   "libredesk-app-1": {
    "allowed_diff": [],
+   "repo_digest": "libredesk/libredesk@sha256:84a1640e169a0aa67c985b3530a8c7790171480ad6ddc6b8d53efb4467b478d2",
    "source": "Libredesk's image, pinned by digest: an unused support desk with nothing in it, to be removed"
   },
   "libredesk-db-1": {
    "allowed_diff": [],
+   "repo_digest": "postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325",
    "source": "Postgres's image, pinned by digest: an unused support desk with nothing in it, to be removed"
   },
   "libredesk-redis-1": {
    "allowed_diff": [],
+   "repo_digest": "redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe",
    "source": "Redis's image, pinned by digest: an unused support desk with nothing in it, to be removed"
   },
   "mailbox-mailbox-1": {
@@ -44,30 +48,49 @@
   }
  },
  "host_processes": [
+  "apt-daily-upgrade.service *",
+  "apt-daily.service *",
+  "bramble-*.service *",
   "containerd.service /usr/bin/containerd",
   "containerd.service /usr/bin/containerd-shim-runc-v2",
   "cron.service /usr/sbin/cron",
   "dbus.service /usr/bin/dbus-daemon",
   "docker.service /usr/bin/docker-proxy",
   "docker.service /usr/bin/dockerd",
+  "dpkg-db-backup.service *",
+  "e2scrub_all.service *",
+  "fstrim.service *",
   "getty@tty1.service /usr/sbin/agetty",
   "init.scope /usr/lib/systemd/systemd",
+  "logrotate.service *",
+  "man-db.service *",
   "qemu-guest-agent.service /usr/sbin/qemu-ga",
+  "session-*.scope /usr/lib/openssh/sshd-session",
+  "ssh.service /usr/lib/openssh/sshd-session",
   "ssh.service /usr/sbin/sshd",
   "systemd-journald.service /usr/lib/systemd/systemd-journald",
   "systemd-logind.service /usr/lib/systemd/systemd-logind",
   "systemd-timesyncd.service /usr/lib/systemd/systemd-timesyncd",
+  "systemd-tmpfiles-clean.service *",
   "systemd-udevd.service /usr/bin/udevadm",
   "unattended-upgrades.service /usr/bin/python3.13",
-  "ssh.service /usr/lib/openssh/sshd-session",
-  "session-*.scope /usr/lib/openssh/sshd-session",
-  "user@*.service /usr/lib/systemd/systemd"
+  "user@*.service /usr/lib/systemd/systemd",
+  "user@*.service /usr/lib/systemd/systemd-executor"
  ],
  "journal_address_units": [
   "ssh.service",
   "sshd-session",
   "session-*.scope",
   "systemd-timesyncd.service"
+ ],
+ "journal_request_units": [
+  "docker.service"
+ ],
+ "log_files_with_addresses": [
+  "/var/log/apt/eipp.log*",
+  "/var/log/btmp*",
+  "/var/log/lastlog",
+  "/var/log/wtmp*"
  ],
  "mailbox_columns": {
   "__drizzle_migrations": [

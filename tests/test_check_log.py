@@ -92,6 +92,11 @@ class CheckLog(unittest.TestCase):
         problems = cl.check_log([later, earlier], [l1, l2], self.volunteers)
         self.assertTrue(any("before" in p for p in problems), problems)
 
+    def test_a_retired_volunteers_results_are_still_theirs(self):
+        entry, leaf = self.alice.publish("2026-12-25T07:00:00Z", 12)
+        retired = [dict(self.alice.listing, retired=True)]
+        self.assertEqual(cl.check_log([entry], [leaf], retired), [])
+
     def test_an_entry_sigsum_never_got_is_a_problem(self):
         entry, _ = self.alice.publish("2026-12-25T07:00:00Z", 12)
         problems = cl.check_log([entry], [], self.volunteers)

@@ -1,5 +1,8 @@
 import os
+import socket
+import ssl
 import subprocess
+import threading
 import sys
 import tempfile
 import unittest
@@ -57,6 +60,39 @@ class SameMachine(unittest.TestCase):
         cf_key, cf_der = make_cert(self.d, "cf", "/O=Cloudflare, Inc./CN=mailbox.bramble.sh")
         c = ba.check_same_machine("mailbox.bramble.sh", cf_der, self.der, b"", self.challenge)
         self.assertEqual((c.verdict, c.reason), ("could not check", "behind the emergency proxy"))
+
+    def test_an_answer_from_cloudflares_addresses_cant_be_checked(self):
+        other_key, other_der = make_cert(self.d, "edge", "/O=Google Trust Services/CN=mailbox.bramble.sh")
+        c = ba.check_same_machine("mailbox.bramble.sh", other_der, self.der, b"", self.challenge, peer="104.16.5.5")
+        self.assertEqual((c.verdict, c.reason), ("could not check", "behind the emergency proxy"))
+        c = ba.check_same_machine("mailbox.bramble.sh", other_der, self.der, b"", self.challenge, peer="62.83.122.140")
+        self.assertEqual(c.verdict, "fail")
+        self.assertTrue(ba.cloudflare_address("2606:4700::6810:1"))
+        self.assertFalse(ba.cloudflare_address("62.83.122.140"))
+
+    def test_served_cert_gives_the_certificate_and_the_address_that_served_it(self):
+        pem = self.d / "mailbox.pem"
+        server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.load_cert_chain(str(pem), str(self.d / "mailbox.key"))
+        listener = socket.create_server(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+
+        def serve():
+            conn, _ = listener.accept()
+            try:
+                with server.wrap_socket(conn, server_side=True) as tls:
+                    tls.recv(1)
+            except (ssl.SSLError, OSError):
+                pass
+        threading.Thread(target=serve, daemon=True).start()
+        client = ssl.create_default_context(cafile=str(pem))
+        client.check_hostname = False
+        der, peer = ba.served_cert("127.0.0.1", port, client)
+        listener.close()
+        self.assertEqual((der, peer), (self.der, "127.0.0.1"))
+
+    def test_ssh_goes_to_a_name_the_proxy_never_covers(self):
+        self.assertEqual(ba.SSH_HOST, "turn.bramble.sh")
 
     def test_cloudflares_issuer_is_known_however_openssl_prints_it(self):
         for issuer in ('issuer=C = US, O = "Cloudflare, Inc.", CN = Cloudflare Inc ECC CA-3',  # OpenSSL 3.0

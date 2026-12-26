@@ -36,7 +36,30 @@ class PrivacyChecks(unittest.TestCase):
 
     def test_an_access_log_file_fails(self):
         f = copy.deepcopy(GOOD)
-        f["access_logs"] = ["/var/log/nginx/access.log"]
+        f["log_files"]["/var/log/nginx/access.log"] = {"lines": 0, "addresses": 0, "requests": 0}
+        self.assertEqual(verdicts(f)["no request logs"], "fail")
+
+    def test_a_log_file_with_addresses_fails_unless_expected_lists_it(self):
+        f = copy.deepcopy(GOOD)
+        f["log_files"]["/srv/x/requests.log"] = {"lines": 9, "addresses": 2, "requests": 0}
+        self.assertEqual(verdicts(f)["no request logs"], "fail")
+        f = copy.deepcopy(GOOD)
+        f["log_files"]["/var/log/wtmp"] = {"lines": 3, "addresses": 2, "requests": 0}
+        self.assertEqual(verdicts(f)["no request logs"], "pass")
+
+    def test_a_log_driver_that_ships_logs_away_fails(self):
+        f = copy.deepcopy(GOOD)
+        f["containers"][0]["log_driver"] = "syslog"
+        self.assertEqual(verdicts(f)["no request logs"], "fail")
+        f = copy.deepcopy(GOOD)
+        f["daemon_logging"] = {"log-driver": "gelf"}
+        self.assertEqual(verdicts(f)["no request logs"], "fail")
+
+    def test_dockers_own_api_errors_are_allowed_their_routes(self):
+        f = copy.deepcopy(GOOD)
+        f["log_counts"]["journal"]["docker.service"] = {"lines": 9, "addresses": 0, "requests": 3}
+        self.assertEqual(verdicts(f)["no request logs"], "pass")
+        f["log_counts"]["journal"]["docker.service"]["addresses"] = 1
         self.assertEqual(verdicts(f)["no request logs"], "fail")
 
     def test_caddy_access_logging_fails(self):
@@ -55,8 +78,9 @@ class PrivacyChecks(unittest.TestCase):
         f["processes"].append({"exe": "/usr/bin/bash", "container": None, "unit": "session-12.scope"})
         check = next(c for c in ba.privacy_checks(f, EXPECTED) if c.name == "nothing else runs")
         self.assertEqual(check.verdict, "fail")
-        self.assertIn("collector.service /usr/bin/python3.13", check.reason)
-        self.assertNotIn("session-12.scope", check.reason)
+        self.assertIn("1 host program", check.reason)
+        self.assertIn("collector.service /usr/bin/python3.13", check.evidence["unexpected"])
+        self.assertNotIn("session-12.scope /usr/bin/bash", check.evidence["unexpected"])
 
     def test_a_column_or_table_expected_doesnt_list_fails_by_name(self):
         f = copy.deepcopy(GOOD)
@@ -82,15 +106,31 @@ class PrivacyChecks(unittest.TestCase):
         f["backup_dates"].append("2026-12-09T09:15:00Z")
         self.assertEqual(verdicts(f)["backups 14 days at most"], "fail")
 
+    def test_a_container_on_another_image_than_expected_pins_fails(self):
+        f = copy.deepcopy(GOOD)
+        e = copy.deepcopy(EXPECTED)
+        e["containers"]["caddy-caddy-1"]["repo_digest"] = "bramble-caddy@sha256:" + "d" * 64
+        self.assertEqual(verdicts(f, e)["nothing else runs"], "fail")
+        e["containers"]["caddy-caddy-1"]["repo_digest"] = f["containers"][2]["repo_digest"]
+        self.assertEqual(verdicts(f, e)["nothing else runs"], "pass")
+
+    def test_a_queue_rule_counts_as_copying(self):
+        f = copy.deepcopy(GOOD)
+        f["nft_ruleset"]["nftables"].append({"rule": {"expr": [{"queue": {"num": 0}}]}})
+        self.assertEqual(verdicts(f)["no packet copying"], "fail")
+
     def test_a_dup_rule_fails(self):
         f = copy.deepcopy(GOOD)
         f["nft_ruleset"]["nftables"].append({"rule": {"expr": [{"dup": {"addr": "10.0.0.9"}}]}})
         self.assertEqual(verdicts(f)["no packet copying"], "fail")
 
     def test_what_is_published_never_maps_the_server(self):
-        for c in ba.privacy_checks(GOOD, EXPECTED):
-            text = ba.canonical(c.public).decode()
-            for word in ("processes", "ruleset", "hosts", "kernel", "/usr/sbin/sshd", "mailbox:7400"):
+        f = copy.deepcopy(GOOD)
+        f["processes"].append({"exe": "/usr/bin/python3.13", "container": None, "unit": "collector.service"})
+        for c in ba.privacy_checks(f, EXPECTED):
+            text = ba.canonical(c.public).decode() + c.reason
+            for word in ("processes", "ruleset", "hosts", "kernel", "/usr/sbin/sshd", "mailbox:7400",
+                         "collector.service", "/usr/bin/python3.13"):
                 self.assertNotIn(word, text, f"{c.name} publishes {word}")
 
 

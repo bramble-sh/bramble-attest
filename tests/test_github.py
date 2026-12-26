@@ -1,3 +1,4 @@
+import copy
 import json
 import sys
 import unittest
@@ -48,13 +49,36 @@ class PublishedCode(unittest.TestCase):
         deploys = [dict(d, commit="f" * 40) if d["service"] == "mailbox" else d for d in deploys]
         self.assertEqual(ba.check_published_code("mailbox", version, deploys, statements, running, config).verdict, "fail")
 
-    def test_a_digest_the_log_doesnt_have_yet_is_a_deploy_in_progress(self):
+    def test_an_attested_digest_the_log_doesnt_have_yet_is_a_deploy_in_progress(self):
+        version, deploys, statements, running, config = load()
+        new = "ghcr.io/bramble-sh/mailbox@sha256:" + "2" * 64
+        version = dict(version, image=new)
+        running = dict(running, repo_digest=new, image_id="sha256:" + "2" * 64)
+        attested = copy.deepcopy(statements[0])
+        attested["subject"] = [{"name": "ghcr.io/bramble-sh/mailbox", "digest": {"sha256": "2" * 64}}]
+        c = ba.check_published_code("mailbox", version, deploys, statements + [attested], running, config)
+        self.assertEqual((c.verdict, c.reason), ("could not check", "deploy in progress"))
+
+    def test_an_image_no_deploy_recorded_and_github_never_attested_fails(self):
         version, deploys, statements, running, config = load()
         new = "ghcr.io/bramble-sh/mailbox@sha256:" + "2" * 64
         version = dict(version, image=new)
         running = dict(running, repo_digest=new, image_id="sha256:" + "2" * 64)
         c = ba.check_published_code("mailbox", version, deploys, statements, running, config)
+        self.assertEqual(c.verdict, "fail")
+
+    def test_a_deploy_between_the_two_reads_of_version_is_in_progress(self):
+        version, deploys, statements, running, config = load()
+        before = dict(version, image="ghcr.io/bramble-sh/mailbox@sha256:" + "4" * 64)
+        running = dict(running, repo_digest=before["image"], image_id="sha256:" + "4" * 64)
+        c = ba.check_published_code("mailbox", version, deploys, statements, running, config, version_before=before)
         self.assertEqual((c.verdict, c.reason), ("could not check", "deploy in progress"))
+
+    def test_trouble_with_gh_never_changes_the_verdict(self):
+        with mock.patch.object(ba, "gh_verify", return_value={"ok": False, "output": "run gh auth login"}):
+            c = ba.check_published_code("mailbox", *load())
+        self.assertEqual(c.verdict, "pass", c.reason)
+        self.assertEqual(c.evidence["gh_attestation_verify"]["output"], "run gh auth login")
 
     def test_running_an_older_deploy_fails(self):
         version, deploys, statements, running, config = load()

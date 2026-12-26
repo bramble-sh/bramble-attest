@@ -22,6 +22,14 @@
   "sshd-session",
   "session-*.scope"
  ],
+ "journal_request_units": [
+  "docker.service"
+ ],
+ "log_files_with_addresses": [
+  "/var/log/wtmp*",
+  "/var/log/btmp*",
+  "/var/log/lastlog"
+ ],
  "mailbox_columns": {
   "messages": [
    "mailbox_id",

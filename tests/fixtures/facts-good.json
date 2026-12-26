@@ -1,5 +1,4 @@
 {
- "access_logs": [],
  "backup_dates": [
   "2026-12-24T09:15:00Z",
   "2026-12-11T09:15:00Z"
@@ -107,6 +106,18 @@
     "lines": 25000,
     "requests": 0
    }
+  }
+ },
+ "log_files": {
+  "/var/log/dpkg.log": {
+   "addresses": 0,
+   "lines": 40,
+   "requests": 0
+  },
+  "/var/log/wtmp": {
+   "addresses": 1,
+   "lines": 3,
+   "requests": 0
   }
  },
  "mailbox_columns": {
