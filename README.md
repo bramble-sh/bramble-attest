@@ -57,6 +57,9 @@ It exits 0 when every check passes, 1 when one fails, 2 when one couldn't be che
 your setup needs fixing first. A result that couldn't be published is kept and sent on your next
 run. To run it daily, put the same line in cron, with `SSH_AUTH_SOCK` pointing at your agent.
 
+Please run it at most once a day: the Sigsum token is shared by every volunteer. To stop
+volunteering, email us: you're marked retired, and your past results still check.
+
 ## Checking the logs
 
 ```sh
